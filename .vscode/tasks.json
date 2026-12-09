@@ -93,6 +93,20 @@
                 "${workspaceFolder}/EmoTracker.sln"
             ],
             "problemMatcher": []
+        },
+        {
+            "label": "publish portable exe (Debug)",
+            "type": "process",
+            "command": "powershell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/scripts/publish-portable.ps1"
+            ],
+            "problemMatcher": "$msCompile",
+            "group": "build"
         }
     ]
 }

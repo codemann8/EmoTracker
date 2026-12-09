@@ -1,0 +1,404 @@
+using EmoTracker.Data.AutoTracking;
+using Serilog;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading.Tasks;
+
+namespace EmoTracker.Providers.PC
+{
+    /// <summary>
+    /// One process, read and written through SNI's PcMemory service. Pack
+    /// addresses are module offsets. Pointer chasing is done by SNI, because
+    /// a pointer value is a virtual address in that process.
+    /// </summary>
+    public sealed class PcProcessDevice : AutoTrackingDeviceBase, IProcessMemory, IBatchProcessMemory
+    {
+        static readonly IReadOnlyList<IProviderOption> EmptyOptions = Array.Empty<IProviderOption>();
+        static readonly IReadOnlyList<IProviderOperation> EmptyOperations = Array.Empty<IProviderOperation>();
+        const int ModuleRefreshMilliseconds = 200;
+
+        readonly PcGateway mGateway;
+        readonly int mPid;
+        readonly string mDisplayName;
+        readonly object mGate = new object();
+        readonly Dictionary<string, ulong> mModules = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+        string mDefaultModule;
+        string mMainModule;
+        bool mIs64;
+        bool mConnected;
+        DateTime mModulesAt;
+
+        internal PcProcessDevice(PcGateway gateway, int processId, string displayName, string defaultModule)
+        {
+            mGateway = gateway;
+            mPid = processId;
+            mDisplayName = displayName;
+            mDefaultModule = defaultModule;
+        }
+
+        public int ProcessId
+        {
+            get { return mPid; }
+        }
+
+        /// <summary>Module file name pack addresses are relative to. Null uses the process main module.</summary>
+        public string DefaultModule
+        {
+            get { return mDefaultModule; }
+            set { mDefaultModule = value; }
+        }
+
+        public override string Id
+        {
+            get { return mPid.ToString(); }
+        }
+
+        public override string DisplayName
+        {
+            get { return mDisplayName; }
+        }
+
+        public override bool IsConnected
+        {
+            get { return mConnected; }
+        }
+
+        public override event EventHandler<bool> ConnectionStatusChanged;
+
+        public override IReadOnlyList<IProviderOption> Options
+        {
+            get { return EmptyOptions; }
+        }
+
+        public override IReadOnlyList<IProviderOperation> Operations
+        {
+            get { return EmptyOperations; }
+        }
+
+        public bool IsAlive
+        {
+            get { return mConnected; }
+        }
+
+        public bool Is64Bit
+        {
+            get
+            {
+                lock (mGate)
+                    return mIs64;
+            }
+        }
+
+        public string MainModuleName
+        {
+            get
+            {
+                lock (mGate)
+                    return mMainModule;
+            }
+        }
+
+        public override string ToString()
+        {
+            return mDisplayName;
+        }
+
+        public bool TryGetModuleBase(string moduleName, out ulong baseAddress)
+        {
+            baseAddress = 0;
+            if (!mConnected)
+                return false;
+            if (!EnsureModules())
+                return false;
+
+            lock (mGate)
+                return Lookup(moduleName, out baseAddress);
+        }
+
+        public bool ReadVirtual(ulong address, byte[] buffer)
+        {
+            if (buffer == null || buffer.Length == 0 || !mConnected)
+                return false;
+
+            return ReadChunks(buffer, (offset, size) => new PcReadRequest
+            {
+                Absolute = true,
+                Offset = address + (ulong)offset,
+                Size = size
+            });
+        }
+
+        public bool TryReadRanges(IReadOnlyList<PcReadRequest> requests, PcReadResult[] results)
+        {
+            if (!mConnected || results == null)
+                return false;
+            if (requests == null || requests.Count == 0)
+                return true;
+
+            var reach = mGateway.Read(mPid, requests, results, out bool is64, out string main);
+            if (reach == PcGateway.Reach.Rejected)
+                return true;
+            if (reach != PcGateway.Reach.Ok)
+            {
+                DropConnection();
+                return false;
+            }
+
+            NoteProcess(is64, main);
+            return true;
+        }
+
+        public override bool Read(ulong startAddress, byte[] buffer)
+        {
+            if (buffer == null || buffer.Length == 0 || !mConnected)
+                return false;
+
+            return ReadChunks(buffer, (offset, size) => new PcReadRequest
+            {
+                Module = mDefaultModule,
+                Offset = startAddress + (ulong)offset,
+                Size = size
+            });
+        }
+
+        /// <summary>
+        /// Exe path and file version. The path comes from SNI. The version
+        /// is read from that file, so this does not open the process for
+        /// memory reads and does not require a connection.
+        /// </summary>
+        public ProcessImageInfo QueryImage()
+        {
+            string path = mGateway.ImagePath(mPid);
+            if (string.IsNullOrEmpty(path))
+                return null;
+
+            string directory = null;
+            try
+            {
+                directory = Path.GetDirectoryName(path);
+            }
+            catch (Exception)
+            {
+                // A path that Path cannot split is still returned in FilePath.
+            }
+
+            string fileVersion = null;
+            string productVersion = null;
+            string productName = null;
+            try
+            {
+                FileVersionInfo info = FileVersionInfo.GetVersionInfo(path);
+                fileVersion = info.FileVersion;
+                productVersion = info.ProductVersion;
+                productName = info.ProductName;
+            }
+            catch (Exception)
+            {
+                // The path is still useful when the version resource cannot be read.
+            }
+
+            return new ProcessImageInfo(path, directory, fileVersion, productVersion, productName);
+        }
+
+        public override bool Write(ulong startAddress, byte[] buffer)
+        {
+            if (buffer == null || buffer.Length == 0 || !mConnected)
+                return false;
+
+            int done = 0;
+            while (done < buffer.Length)
+            {
+                int size = Math.Min(PcMemoryMap.MaxReadSize, buffer.Length - done);
+                byte[] chunk = buffer;
+                if (done != 0 || size != buffer.Length)
+                {
+                    chunk = new byte[size];
+                    Buffer.BlockCopy(buffer, done, chunk, 0, size);
+                }
+
+                var oks = new bool[1];
+                var reach = mGateway.Write(mPid, new[]
+                {
+                    new PcWriteRequest
+                    {
+                        Module = mDefaultModule,
+                        Offset = startAddress + (ulong)done,
+                        Data = chunk
+                    }
+                }, oks, out bool is64, out string main);
+                if (reach == PcGateway.Reach.Rejected)
+                    return false;
+                if (reach != PcGateway.Reach.Ok)
+                {
+                    DropConnection();
+                    return false;
+                }
+
+                NoteProcess(is64, main);
+                if (!oks[0])
+                    return false;
+
+                done += size;
+            }
+
+            Log.Debug("[PC] Wrote {Length} bytes at module+0x{Address:X}", buffer.Length, startAddress);
+            return true;
+        }
+
+        public override bool Write8(ulong address, byte value)
+        {
+            return Write(address, new[] { value });
+        }
+
+        public override bool Write16(ulong address, ushort value)
+        {
+            return Write(address, BitConverter.GetBytes(value));
+        }
+
+        public override bool Write32(ulong address, uint value)
+        {
+            return Write(address, BitConverter.GetBytes(value));
+        }
+
+        public override bool Write64(ulong address, ulong value)
+        {
+            return Write(address, BitConverter.GetBytes(value));
+        }
+
+        public override Task ConnectAsync()
+        {
+            var modules = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            var reach = mGateway.Modules(mPid, out bool is64, out string main, modules);
+            if (reach != PcGateway.Reach.Ok)
+            {
+                SetConnected(false);
+                return Task.CompletedTask;
+            }
+
+            lock (mGate)
+            {
+                mModules.Clear();
+                foreach (var pair in modules)
+                    mModules[pair.Key] = pair.Value;
+                mModulesAt = DateTime.UtcNow;
+                mIs64 = is64;
+                mMainModule = main;
+            }
+
+            SetConnected(true);
+            return Task.CompletedTask;
+        }
+
+        public override Task DisconnectAsync()
+        {
+            SetConnected(false);
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+            SetConnected(false);
+            base.Dispose();
+        }
+
+        bool ReadChunks(byte[] buffer, Func<int, int, PcReadRequest> make)
+        {
+            int done = 0;
+            while (done < buffer.Length)
+            {
+                int size = Math.Min(PcMemoryMap.MaxReadSize, buffer.Length - done);
+                var hits = new PcReadResult[1];
+                if (!TryReadRanges(new[] { make(done, size) }, hits))
+                    return false;
+                if (!hits[0].Ok || hits[0].Data == null || hits[0].Data.Length != size)
+                    return false;
+
+                Buffer.BlockCopy(hits[0].Data, 0, buffer, done, size);
+                done += size;
+            }
+
+            return true;
+        }
+
+        bool EnsureModules()
+        {
+            lock (mGate)
+            {
+                if (mModulesAt != default && (DateTime.UtcNow - mModulesAt).TotalMilliseconds < ModuleRefreshMilliseconds)
+                    return true;
+            }
+
+            var modules = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            var reach = mGateway.Modules(mPid, out bool is64, out string main, modules);
+            if (reach != PcGateway.Reach.Ok)
+            {
+                DropConnection();
+                return false;
+            }
+
+            lock (mGate)
+            {
+                mModules.Clear();
+                foreach (var pair in modules)
+                    mModules[pair.Key] = pair.Value;
+                mModulesAt = DateTime.UtcNow;
+                mIs64 = is64;
+                mMainModule = main;
+            }
+
+            return true;
+        }
+
+        void NoteProcess(bool is64, string main)
+        {
+            lock (mGate)
+            {
+                mIs64 = is64;
+                if (!string.IsNullOrEmpty(main))
+                    mMainModule = main;
+            }
+        }
+
+        bool Lookup(string moduleName, out ulong baseAddress)
+        {
+            if (string.IsNullOrWhiteSpace(moduleName))
+                moduleName = mMainModule;
+
+            baseAddress = 0;
+            if (string.IsNullOrEmpty(moduleName))
+                return false;
+
+            if (mModules.TryGetValue(moduleName, out baseAddress))
+                return true;
+
+            if (moduleName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string bare = moduleName.Substring(0, moduleName.Length - 4);
+                if (mModules.TryGetValue(bare, out baseAddress))
+                    return true;
+            }
+            else if (mModules.TryGetValue(moduleName + ".exe", out baseAddress))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        void DropConnection()
+        {
+            SetConnected(false);
+        }
+
+        void SetConnected(bool connected)
+        {
+            if (mConnected == connected)
+                return;
+
+            mConnected = connected;
+            ConnectionStatusChanged?.Invoke(this, connected);
+        }
+    }
+}

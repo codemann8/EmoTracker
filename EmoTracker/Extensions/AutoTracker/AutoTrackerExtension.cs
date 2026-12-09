@@ -6,6 +6,7 @@ using EmoTracker.Data.AutoTracking;
 using EmoTracker.Data.Packages;
 using EmoTracker.Data.Scripting;
 using EmoTracker.Data.Sessions;
+using EmoTracker.Providers.PC;
 using Avalonia.Threading;
 using Newtonsoft.Json.Linq;
 using System;
@@ -13,6 +14,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace EmoTracker.Extensions.AutoTracker
@@ -236,7 +238,8 @@ namespace EmoTracker.Extensions.AutoTracker
         void OnScriptsPropertyChanged(object sender, PropertyChangedEventArgs e)
         {
             if (e.PropertyName == nameof(ScriptManager.MemorySegments)
-                || e.PropertyName == nameof(ScriptManager.MemoryTimers))
+                || e.PropertyName == nameof(ScriptManager.MemoryTimers)
+                || e.PropertyName == nameof(ScriptManager.VariableWatches))
             {
                 NotifyPropertyChanged(nameof(Active));
                 NotifyPropertyChanged(nameof(StatusBarControl));
@@ -250,7 +253,9 @@ namespace EmoTracker.Extensions.AutoTracker
                 if (mApplicableProviders.Count == 0) return false;
                 var scripts = mState?.Scripts;
                 if (scripts == null) return false;
-                return scripts.MemorySegments.Count > 0 || scripts.MemoryTimers.Count > 0;
+                return scripts.MemorySegments.Count > 0
+                    || scripts.MemoryTimers.Count > 0
+                    || scripts.VariableWatches.Count > 0;
             }
         }
 
@@ -308,7 +313,11 @@ namespace EmoTracker.Extensions.AutoTracker
                     {
                         var providers = AutoTrackingProviderRegistry.Instance.GetProvidersForPack(pkg);
                         foreach (var provider in providers)
+                        {
+                            if (provider is PcProcessProvider pc)
+                                pc.ApplyPack(pkg);
                             mApplicableProviders.Add(provider);
+                        }
                     }
                     NotifyPropertyChanged(nameof(ApplicableProviders));
                     // Provider count is one of the two inputs to Active;
@@ -528,6 +537,7 @@ namespace EmoTracker.Extensions.AutoTracker
             if (scripts == null) return;
             foreach (var seg in scripts.MemorySegments) seg.MarkDirty();
             foreach (var t in scripts.MemoryTimers) t.MarkDirty();
+            foreach (var watch in scripts.VariableWatches) watch.MarkDirty();
         }
 
         void CancelReconnect()
@@ -595,6 +605,83 @@ namespace EmoTracker.Extensions.AutoTracker
 
         public short Read16(ulong address, short defaultVal = 0)
             => unchecked((short)ReadU16(address, unchecked((ushort)defaultVal)));
+
+        // Raw writes use the same addresses as the raw reads above. On SNES
+        // that is a bus address. On PC it is an offset from the pack module.
+        // The bytes are little-endian. A failed write returns false and leaves
+        // the connection up unless the process itself is gone.
+
+        public bool WriteU8(ulong address, long value)
+        {
+            if (value < 0 || value > byte.MaxValue)
+                return false;
+            return TryWrite(provider => provider.Write8(address, (byte)value));
+        }
+
+        public bool WriteU16(ulong address, long value)
+        {
+            if (value < 0 || value > ushort.MaxValue)
+                return false;
+            return TryWrite(provider => provider.Write16(address, (ushort)value));
+        }
+
+        public bool WriteU32(ulong address, long value)
+        {
+            if (value < 0 || value > uint.MaxValue)
+                return false;
+            return TryWrite(provider => provider.Write32(address, (uint)value));
+        }
+
+        public bool WriteU64(ulong address, long value)
+        {
+            if (value < 0)
+                return false;
+            return TryWrite(provider => provider.Write64(address, (ulong)value));
+        }
+
+        bool TryWrite(Func<IAutoTrackingProvider, bool> write)
+        {
+            try
+            {
+                if (ActiveProvider != null && Connected)
+                    return write(ActiveProvider);
+            }
+            catch (Exception e)
+            {
+                mState?.Scripts?.OutputError("Error occurred during raw memory write via AutoTracker");
+                mState?.Scripts?.OutputException(e);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Exe path and file version of the selected PC process. Pack scripts
+        /// call <c>AutoTracker:GetProcessImage()</c> and read FilePath,
+        /// Directory, FileVersion, ProductVersion, and ProductName. Returns
+        /// null when the selected device is not a PC process. The process
+        /// does not have to be connected yet.
+        /// </summary>
+        public ProcessImageInfo GetProcessImage()
+        {
+            try
+            {
+                PcProcessDevice device = null;
+                if (ActiveProvider != null)
+                    device = ActiveProvider.DefaultDevice as PcProcessDevice;
+                if (device == null && SelectedProvider != null)
+                    device = SelectedProvider.DefaultDevice as PcProcessDevice;
+                if (device == null)
+                    return null;
+
+                return device.QueryImage();
+            }
+            catch (Exception e)
+            {
+                mState?.Scripts?.OutputError("Error occurred while reading the process image");
+                mState?.Scripts?.OutputException(e);
+                return null;
+            }
+        }
 
         // ---------- Commands ----------------------------------------------
 
@@ -803,8 +890,21 @@ namespace EmoTracker.Extensions.AutoTracker
 
         // ---------- Memory polling ----------------------------------------
 
+        // One published poll. The timer skips a new poll only while this
+        // run is still inside the abandon window. The run clears itself
+        // on the worker. A UI post must not be what releases the next poll:
+        // if that post never runs, every later tick returns immediately and
+        // the segment buffers stay on the last good read.
+        sealed class MemoryPoll
+        {
+            public Task Task;
+            public DateTime StartedUtc;
+        }
+
+        const int PollAbandonMilliseconds = 2000;
+
         System.Timers.Timer mUpdateTimer;
-        Task mActiveUpdateTask = null;
+        MemoryPoll mActivePoll;
 
         void BootTimer()
         {
@@ -825,13 +925,21 @@ namespace EmoTracker.Extensions.AutoTracker
             }
         }
 
-        private bool HasPendingMemoryUpdate() => mActiveUpdateTask != null;
+        private bool HasPendingMemoryUpdate()
+        {
+            MemoryPoll poll = Volatile.Read(ref mActivePoll);
+            if (poll == null || poll.Task == null || poll.Task.IsCompleted)
+                return false;
+
+            return (DateTime.UtcNow - poll.StartedUtc).TotalMilliseconds < PollAbandonMilliseconds;
+        }
 
         public void WaitForPendingMemoryUpdate()
         {
-            if (mActiveUpdateTask != null)
-                mActiveUpdateTask.Wait(1000);
-            mActiveUpdateTask = null;
+            MemoryPoll poll = Volatile.Read(ref mActivePoll);
+            if (poll?.Task != null)
+                poll.Task.Wait(1000);
+            Interlocked.CompareExchange(ref mActivePoll, null, poll);
         }
 
         private void UpdateMemoryHooks(object sender, EventArgs e)
@@ -857,6 +965,11 @@ namespace EmoTracker.Extensions.AutoTracker
                         if (t.ShouldUpdate(now))
                             PushPendingMemoryUpdate(t);
                     }
+                    foreach (var watch in scripts.VariableWatches)
+                    {
+                        if (watch.ShouldUpdate(now))
+                            PushPendingMemoryUpdate(watch);
+                    }
                 }
 
                 PackageManager.Game game = null;
@@ -880,7 +993,14 @@ namespace EmoTracker.Extensions.AutoTracker
                     return;
                 }
 
-                mActiveUpdateTask = Task.Run(() =>
+                MemoryPoll stale = Volatile.Read(ref mActivePoll);
+                if (stale != null)
+                    Interlocked.CompareExchange(ref mActivePoll, null, stale);
+                if (Volatile.Read(ref mActivePoll) != null)
+                    return;
+
+                MemoryPoll poll = new MemoryPoll { StartedUtc = DateTime.UtcNow };
+                poll.Task = new Task(() =>
                 {
                     bool bError = false;
                     try
@@ -905,13 +1025,26 @@ namespace EmoTracker.Extensions.AutoTracker
                     }
                     finally
                     {
-                        Dispatch.BeginInvoke(() =>
+                        Interlocked.CompareExchange(ref mActivePoll, null, poll);
+                        bool reportedError = bError;
+                        try
                         {
-                            Error = bError;
-                            mActiveUpdateTask = null;
-                        });
+                            Dispatch.BeginInvoke(() =>
+                            {
+                                try { Error = reportedError; }
+                                catch { }
+                            });
+                        }
+                        catch
+                        {
+                        }
                     }
                 });
+
+                if (Interlocked.CompareExchange(ref mActivePoll, poll, null) != null)
+                    return;
+
+                poll.Task.Start();
             }
         }
 
